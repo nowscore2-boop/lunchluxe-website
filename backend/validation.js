@@ -27,6 +27,20 @@ export function choice(value, label, choices) {
   return value;
 }
 
+export function reviewPhoto(value) {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > 200000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+    throw new InputError("Review photo must be a JPEG smaller than 150 KB.");
+  }
+  const image = Buffer.from(value, "base64");
+  if (image.length > 150000 || image.length < 4 || image.toString("base64") !== value ||
+      image[0] !== 0xff || image[1] !== 0xd8 || image[2] !== 0xff ||
+      image[image.length - 2] !== 0xff || image[image.length - 1] !== 0xd9) {
+    throw new InputError("Review photo must be a JPEG smaller than 150 KB.");
+  }
+  return image;
+}
+
 function stringList(value, label, maxItems = 12) {
   if (!Array.isArray(value) || !value.length || value.length > maxItems) throw new InputError(`${label} must have 1-${maxItems} items.`);
   value.forEach((item) => text(item, label, 120));

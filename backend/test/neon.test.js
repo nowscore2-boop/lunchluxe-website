@@ -1,11 +1,68 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes, scryptSync } from "node:crypto";
+import { createHash, randomBytes, scryptSync } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import pg from "pg";
 import ExcelJS from "exceljs";
 import { createApp } from "../app.js";
 import { initialCatalog } from "./catalog-fixture.js";
+
+test("review photos work with migrated temporary tables", { skip: !process.env.LUXE_TEST_DATABASE_URL }, async () => {
+  const pool = new pg.Pool({ connectionString: process.env.LUXE_TEST_DATABASE_URL });
+  const client = await pool.connect();
+  let server;
+  try {
+    await client.query("BEGIN");
+    await client.query(`CREATE TEMP TABLE luxe_reviews (
+      id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      name text NOT NULL, rating smallint NOT NULL, comment text NOT NULL,
+      photo bytea, created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    ) ON COMMIT DROP`);
+    await client.query("INSERT INTO luxe_reviews (name,rating,comment) VALUES ('Existing review',5,'Keep this')");
+    const schema = await readFile(new URL("../schema.sql", import.meta.url), "utf8");
+    const migration = schema.match(/ALTER TABLE luxe_reviews ADD COLUMN IF NOT EXISTS meal_photo bytea;/);
+    assert.ok(migration);
+    await client.query(migration[0]);
+    await client.query(migration[0]);
+    assert.equal((await client.query("SELECT name FROM luxe_reviews")).rows[0].name, "Existing review");
+    await client.query("DELETE FROM luxe_reviews");
+    await client.query("CREATE TEMP TABLE luxe_admin_sessions (token_hash text, expires_at timestamptz) ON COMMIT DROP");
+    const token = "a".repeat(43);
+    await client.query("INSERT INTO luxe_admin_sessions VALUES ($1, now() + interval '1 hour')", [createHash("sha256").update(token).digest("hex")]);
+    const app = createApp(client, { publicOrigin: "http://localhost" });
+    server = await new Promise((resolve) => {
+      const instance = app.listen(0, "127.0.0.1", () => resolve(instance));
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
+    const profile = Buffer.from([0xff, 0xd8, 0xff, 0, 0xff, 0xd9]);
+    const meal = Buffer.from([0xff, 0xd8, 0xff, 1, 0xff, 0xd9]);
+    const data = { name: "Sample", rating: 5, comment: "Sample review", photo: profile.toString("base64"), mealPhoto: meal.toString("base64") };
+    const created = await fetch(`${base}/api/admin/reviews`, { method: "POST", headers, body: JSON.stringify(data) });
+    assert.equal(created.status, 201);
+    const { id } = await created.json();
+    const reviews = await (await fetch(`${base}/api/reviews`)).json();
+    assert.equal(reviews.items[0].has_photo, true);
+    assert.equal(reviews.items[0].has_meal_photo, true);
+    const image = await fetch(`${base}/api/reviews/${id}/meal-photo`);
+    assert.equal(image.headers.get("cross-origin-resource-policy"), "cross-origin");
+    assert.deepEqual(Buffer.from(await image.arrayBuffer()), meal);
+    const updated = await fetch(`${base}/api/admin/reviews/${id}`, {
+      method: "PUT", headers, body: JSON.stringify({ name: "Sample", rating: 5, comment: "Sample review", mealPhoto: null }),
+    });
+    assert.equal(updated.status, 200);
+    const photos = await client.query("SELECT photo, meal_photo FROM luxe_reviews WHERE id=$1", [id]);
+    assert.deepEqual(photos.rows[0].photo, profile);
+    assert.equal(photos.rows[0].meal_photo, null);
+    assert.equal((await fetch(`${base}/api/reviews/${id}/meal-photo`)).status, 404);
+  } finally {
+    if (server) await new Promise((resolve) => server.close(resolve));
+    await client.query("ROLLBACK");
+    client.release();
+    await pool.end();
+  }
+});
 
 test("API isolates private records and saves catalog, orders, finance and employee records", { skip: !process.env.LUXE_TEST_DATABASE_URL }, async () => {
   const pool = new pg.Pool({ connectionString: process.env.LUXE_TEST_DATABASE_URL });
@@ -16,7 +73,20 @@ test("API isolates private records and saves catalog, orders, finance and employ
     await client.query("BEGIN");
     await client.query(`CREATE SCHEMA ${schema}`);
     await client.query(`SET LOCAL search_path TO ${schema}`);
+    await client.query(`CREATE TABLE luxe_reviews (
+      id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      name text NOT NULL,
+      rating smallint NOT NULL CHECK (rating BETWEEN 1 AND 5),
+      comment text NOT NULL,
+      photo bytea,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )`);
+    await client.query("INSERT INTO luxe_reviews (name,rating,comment) VALUES ('Existing review',5,'Keep this')");
     await client.query(await readFile(new URL("../schema.sql", import.meta.url), "utf8"));
+    await client.query(await readFile(new URL("../schema.sql", import.meta.url), "utf8"));
+    assert.equal((await client.query("SELECT name FROM luxe_reviews")).rows[0].name, "Existing review");
+    await client.query("DELETE FROM luxe_reviews");
     await client.query("INSERT INTO luxe_catalog (id, data) VALUES (1, $1)", [JSON.stringify(await initialCatalog())]);
     const salt = randomBytes(16).toString("hex");
     const password = "test password only";
@@ -41,6 +111,53 @@ test("API isolates private records and saves catalog, orders, finance and employ
     const login = await request("/api/admin/login", "POST", { username: "test-admin", password });
     assert.equal(login.status, 200);
     token = login.data.token;
+    assert.equal((await request("/api/admin/reviews", "GET", undefined, false)).status, 401);
+    const photo = Buffer.from([0xff, 0xd8, 0xff, 0x00, 0xff, 0xd9]);
+    const mealPhoto = Buffer.from([0xff, 0xd8, 0xff, 0x01, 0xff, 0xd9]);
+    const review = await request("/api/admin/reviews", "POST", { name: "Test customer", rating: 5, comment: "A real review", photo: photo.toString("base64"), mealPhoto: mealPhoto.toString("base64") });
+    assert.equal(review.status, 201);
+    const reviewId = review.data.id;
+    const publicReviews = await request("/api/reviews");
+    assert.equal(publicReviews.data.items[0].name, "Test customer");
+    assert.equal(publicReviews.data.items[0].has_photo, true);
+    assert.equal(publicReviews.data.items[0].has_meal_photo, true);
+    assert.equal((await request("/api/admin/reviews")).data.items[0].has_meal_photo, true);
+    const image = await fetch(`${base}/api/reviews/${reviewId}/photo`);
+    assert.equal(image.headers.get("content-type"), "image/jpeg");
+    assert.equal(image.headers.get("cross-origin-resource-policy"), "cross-origin");
+    assert.deepEqual(Buffer.from(await image.arrayBuffer()), photo);
+    const mealImage = await fetch(`${base}/api/reviews/${reviewId}/meal-photo`);
+    assert.equal(mealImage.headers.get("content-type"), "image/jpeg");
+    assert.equal(mealImage.headers.get("cross-origin-resource-policy"), "cross-origin");
+    assert.deepEqual(Buffer.from(await mealImage.arrayBuffer()), mealPhoto);
+    assert.equal((await request(`/api/admin/reviews/${reviewId}`, "PUT", { name: "Updated", rating: 4, comment: "Updated review" })).status, 200);
+    assert.equal((await request("/api/reviews")).data.items[0].has_photo, true);
+    assert.equal((await request("/api/reviews")).data.items[0].has_meal_photo, true);
+    assert.equal((await request(`/api/admin/reviews/${reviewId}`, "PUT", { name: "Updated", rating: 4, comment: "Updated review", photo: null })).status, 200);
+    assert.equal((await fetch(`${base}/api/reviews/${reviewId}/photo`)).status, 404);
+    assert.equal((await request("/api/reviews")).data.items[0].has_meal_photo, true);
+    assert.equal((await request(`/api/admin/reviews/${reviewId}`, "PUT", { name: "Updated", rating: 4, comment: "Updated review", photo: photo.toString("base64"), mealPhoto: null })).status, 200);
+    assert.equal((await request("/api/reviews")).data.items[0].has_photo, true);
+    assert.equal((await fetch(`${base}/api/reviews/${reviewId}/meal-photo`)).status, 404);
+    assert.equal((await request("/api/admin/reviews", "POST", { name: "Invalid", rating: 6, comment: "No" })).status, 400);
+    assert.equal((await request("/api/admin/reviews", "POST", { name: "Invalid", rating: 5, comment: "No", photo: "not-an-image" })).status, 400);
+    assert.equal((await request("/api/admin/reviews", "POST", { name: "Invalid", rating: 5, comment: "No", mealPhoto: "not-an-image" })).status, 400);
+    const largePhoto = Buffer.alloc(150000);
+    photo.copy(largePhoto, 0, 0, 3);
+    photo.copy(largePhoto, largePhoto.length - 2, photo.length - 2);
+    const largeReview = await request("/api/admin/reviews", "POST", { name: "Large photos", rating: 5, comment: "Two photos", photo: largePhoto.toString("base64"), mealPhoto: largePhoto.toString("base64") });
+    assert.equal(largeReview.status, 201);
+    assert.equal((await request(`/api/admin/reviews/${largeReview.data.id}`, "DELETE")).status, 204);
+    await client.query("INSERT INTO luxe_reviews (name,rating,comment) SELECT 'Page test',5,'Review' FROM generate_series(1,6)");
+    assert.equal((await request("/api/reviews")).data.hasMore, true);
+    assert.equal((await request("/api/reviews?offset=6")).data.items.length, 1);
+    assert.equal((await request(`/api/admin/reviews/${reviewId}`, "DELETE")).status, 204);
+    assert.equal((await request(`/api/admin/reviews/${reviewId}`, "DELETE")).status, 404);
+    await client.query("INSERT INTO luxe_reviews (name,rating,comment) SELECT 'Admin page test',4,'Review' FROM generate_series(1,50)");
+    const adminReviews = await request("/api/admin/reviews");
+    assert.equal(adminReviews.data.items.length, 50);
+    assert.equal(adminReviews.data.hasMore, true);
+    assert.equal((await request("/api/admin/reviews?offset=50")).data.items.length, 6);
     const catalog = await request("/api/catalog");
     assert.equal(catalog.status, 200);
     const updated = structuredClone(catalog.data.data);

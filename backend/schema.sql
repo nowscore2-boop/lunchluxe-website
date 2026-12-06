@@ -75,3 +75,16 @@ CREATE TABLE IF NOT EXISTS luxe_inventory (
   supplier_id bigint REFERENCES luxe_suppliers(id),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS luxe_reviews (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name text NOT NULL,
+  rating smallint NOT NULL CHECK (rating BETWEEN 1 AND 5),
+  comment text NOT NULL,
+  photo bytea,
+  meal_photo bytea,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE luxe_reviews ADD COLUMN IF NOT EXISTS meal_photo bytea;

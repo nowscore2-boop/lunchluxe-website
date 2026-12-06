@@ -4,7 +4,7 @@ import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
-import { InputError, choice, date, integer, text, validateCatalog } from "./validation.js";
+import { InputError, choice, date, integer, reviewPhoto, text, validateCatalog } from "./validation.js";
 import { inventoryItem, readWorkbook, writeWorkbook } from "./inventory.js";
 
 const scrypt = promisify(scryptCallback);
@@ -24,6 +24,7 @@ export function createApp(pool, config) {
   app.set("trust proxy", 1);
   app.use(helmet());
   app.use(cors({ origin: config.publicOrigin }));
+  app.use("/api/admin/reviews", express.json({ limit: "512kb" }));
   app.use(express.json({ limit: "256kb" }));
   const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, standardHeaders: "draft-7", legacyHeaders: false });
   const orderLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 15, standardHeaders: "draft-7", legacyHeaders: false });
@@ -36,6 +37,23 @@ export function createApp(pool, config) {
     const { rows } = await pool.query("SELECT version, data FROM luxe_catalog WHERE id = 1");
     if (!rows[0]) throw new Error("Catalog is not initialized. Run the migration.");
     res.set("Cache-Control", "no-store").json(rows[0]);
+  }));
+  app.get("/api/reviews", asyncRoute(async (req, res) => {
+    const offset = integer(Number(req.query.offset ?? 0), "Offset", 0, 10000000);
+    const result = await pool.query("SELECT id, name, rating, comment, photo IS NOT NULL AS has_photo, meal_photo IS NOT NULL AS has_meal_photo FROM luxe_reviews ORDER BY id DESC LIMIT 7 OFFSET $1", [offset]);
+    res.set("Cache-Control", "no-store").json({ items: result.rows.slice(0, 6), hasMore: result.rows.length > 6 });
+  }));
+  app.get("/api/reviews/:id/photo", asyncRoute(async (req, res) => {
+    const id = integer(Number(req.params.id), "Review ID", 1, Number.MAX_SAFE_INTEGER);
+    const result = await pool.query("SELECT photo FROM luxe_reviews WHERE id=$1 AND photo IS NOT NULL", [id]);
+    if (!result.rowCount) return res.status(404).json({ error: "Review photo not found." });
+    res.set({ "Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "cross-origin" }).type("image/jpeg").send(result.rows[0].photo);
+  }));
+  app.get("/api/reviews/:id/meal-photo", asyncRoute(async (req, res) => {
+    const id = integer(Number(req.params.id), "Review ID", 1, Number.MAX_SAFE_INTEGER);
+    const result = await pool.query("SELECT meal_photo FROM luxe_reviews WHERE id=$1 AND meal_photo IS NOT NULL", [id]);
+    if (!result.rowCount) return res.status(404).json({ error: "Review meal photo not found." });
+    res.set({ "Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "cross-origin" }).type("image/jpeg").send(result.rows[0].meal_photo);
   }));
 
   app.post("/api/orders", orderLimiter, asyncRoute(async (req, res) => {
@@ -88,6 +106,37 @@ export function createApp(pool, config) {
     res.status(204).end();
   }));
   app.get("/api/admin/session", (_req, res) => res.json({ ok: true }));
+  app.get("/api/admin/reviews", asyncRoute(async (req, res) => {
+    const offset = integer(Number(req.query.offset ?? 0), "Offset", 0, 10000000);
+    const result = await pool.query("SELECT id, name, rating, comment, photo IS NOT NULL AS has_photo, meal_photo IS NOT NULL AS has_meal_photo FROM luxe_reviews ORDER BY id DESC LIMIT 51 OFFSET $1", [offset]);
+    res.json({ items: result.rows.slice(0, 50), hasMore: result.rows.length > 50, supportsMealPhoto: true });
+  }));
+  app.post("/api/admin/reviews", asyncRoute(async (req, res) => {
+    const b = req.body || {};
+    const result = await pool.query(
+      "INSERT INTO luxe_reviews (name,rating,comment,photo,meal_photo) VALUES ($1,$2,$3,$4,$5) RETURNING id",
+      [text(b.name, "Name", 120), integer(b.rating, "Rating", 1, 5), text(b.comment, "Review", 1000), reviewPhoto(b.photo ?? null), reviewPhoto(b.mealPhoto ?? null)],
+    );
+    res.status(201).json(result.rows[0]);
+  }));
+  app.put("/api/admin/reviews/:id", asyncRoute(async (req, res) => {
+    const id = integer(Number(req.params.id), "Review ID", 1, Number.MAX_SAFE_INTEGER);
+    const b = req.body || {};
+    const hasPhoto = Object.hasOwn(b, "photo");
+    const hasMealPhoto = Object.hasOwn(b, "mealPhoto");
+    const result = await pool.query(
+      "UPDATE luxe_reviews SET name=$1,rating=$2,comment=$3,photo=CASE WHEN $4::boolean THEN $5::bytea ELSE photo END,meal_photo=CASE WHEN $6::boolean THEN $7::bytea ELSE meal_photo END,updated_at=now() WHERE id=$8 RETURNING id",
+      [text(b.name, "Name", 120), integer(b.rating, "Rating", 1, 5), text(b.comment, "Review", 1000), hasPhoto, hasPhoto ? reviewPhoto(b.photo) : null, hasMealPhoto, hasMealPhoto ? reviewPhoto(b.mealPhoto) : null, id],
+    );
+    if (!result.rowCount) return res.status(404).json({ error: "Review not found." });
+    res.json(result.rows[0]);
+  }));
+  app.delete("/api/admin/reviews/:id", asyncRoute(async (req, res) => {
+    const id = integer(Number(req.params.id), "Review ID", 1, Number.MAX_SAFE_INTEGER);
+    const result = await pool.query("DELETE FROM luxe_reviews WHERE id=$1 RETURNING id", [id]);
+    if (!result.rowCount) return res.status(404).json({ error: "Review not found." });
+    res.status(204).end();
+  }));
   app.put("/api/admin/catalog", asyncRoute(async (req, res) => {
     const version = integer(req.body?.version, "Catalog version", 1, 2147483647);
     const data = validateCatalog(req.body?.data);

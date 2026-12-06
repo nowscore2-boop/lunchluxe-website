@@ -9,7 +9,8 @@
   let catalog;
   let version;
   let employees = [];
-  const offsets = { orders: 0, customers: 0, finance: 0, staff: 0 };
+  const offsets = { orders: 0, customers: 0, finance: 0, staff: 0, reviews: 0 };
+  let mealPhotoSupported = false;
   let suppliers = [];
   let inventory = [];
 
@@ -101,7 +102,7 @@
   }
   document.querySelectorAll("[data-tab]").forEach((button) => button.addEventListener("click", () => {
     showTab(button.dataset.tab);
-    const refresh = { overview: refreshOverview, orders: refreshOrders, customers: refreshCustomers }[button.dataset.tab];
+    const refresh = { overview: refreshOverview, orders: refreshOrders, customers: refreshCustomers, reviews: refreshReviews }[button.dataset.tab];
     if (refresh) refresh().catch((error) => message(error.message, true));
   }));
   showTab("overview");
@@ -469,8 +470,106 @@
       form.reset(); await Promise.all([refreshInventory(), refreshOverview()]); message(`Imported ${result.imported} inventory item(s).`);
     });
   });
+  function clearReview() {
+    forms["review-form"].reset();
+    field(forms["review-form"], "id").value = "";
+  }
+  document.querySelector("#review-clear").addEventListener("click", clearReview);
+  async function reviewPhoto(file) {
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 8 * 1024 * 1024) {
+      throw new Error("Choose a JPEG, PNG or WebP photo smaller than 8 MB.");
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      const image = new Image();
+      await new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () => reject(new Error("Could not read the selected photo."));
+        image.src = url;
+      });
+      if (!image.naturalWidth || !image.naturalHeight || image.naturalWidth > 12000 || image.naturalHeight > 12000) {
+        throw new Error("Choose a photo no larger than 12000 pixels on either side.");
+      }
+      const scale = Math.min(1, 400 / Math.max(image.naturalWidth, image.naturalHeight));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Could not prepare the selected photo.");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const encoded = canvas.toDataURL("image/jpeg", 0.8).split(",")[1];
+      if (!encoded || encoded.length > 200000) throw new Error("The photo is too large after resizing. Choose a smaller image.");
+      return encoded;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  async function refreshReviews() {
+    const result = await api(`/api/admin/reviews?offset=${offsets.reviews}`);
+    mealPhotoSupported = result.supportsMealPhoto === true;
+    const root = document.querySelector("#reviews-list");
+    renderEmpty(root, result.items.map((review) => {
+      const node = record([`${review.name} · ${review.rating} / 5 stars`, review.comment]);
+      if (review.has_photo) {
+        const image = document.createElement("img");
+        image.className = "review-photo";
+        image.src = `${base}/api/reviews/${encodeURIComponent(review.id)}/photo`;
+        image.alt = "";
+        image.loading = "lazy";
+        node.prepend(image);
+      }
+      if (review.has_meal_photo) {
+        const image = document.createElement("img");
+        image.className = "review-meal-photo";
+        image.src = `${base}/api/reviews/${encodeURIComponent(review.id)}/meal-photo`;
+        image.alt = "Food or delivery photo";
+        image.loading = "lazy";
+        node.prepend(image);
+      }
+      node.append(recordButton("Edit", () => {
+        const form = forms["review-form"];
+        clearReview();
+        ["id", "name", "rating", "comment"].forEach((name) => { field(form, name).value = review[name]; });
+        form.scrollIntoView({ behavior: "smooth" });
+      }), recordButton("Delete", async () => {
+        if (!confirm(`Delete the review from ${review.name}?`)) return;
+        await api(`/api/admin/reviews/${review.id}`, { method: "DELETE" });
+        if (result.items.length === 1 && offsets.reviews > 0) offsets.reviews -= 50;
+        await refreshReviews();
+        message("Review deleted.");
+      }));
+      return node;
+    }));
+    renderPager(root, "reviews", result.hasMore, refreshReviews);
+  }
+  forms["review-form"].addEventListener("submit", (event) => {
+    event.preventDefault();
+    perform(event.currentTarget, async () => {
+      const form = event.currentTarget;
+      const id = field(form, "id").value;
+      const photo = field(form, "photo").files[0];
+      const removePhoto = field(form, "removePhoto").checked;
+      const mealPhoto = field(form, "mealPhoto").files[0];
+      const removeMealPhoto = field(form, "removeMealPhoto").checked;
+      if (photo && removePhoto) throw new Error("Choose a new customer photo or remove the existing one, not both.");
+      if (mealPhoto && removeMealPhoto) throw new Error("Choose a new food or delivery photo or remove the existing one, not both.");
+      if ((mealPhoto || removeMealPhoto) && !mealPhotoSupported) throw new Error("Food photos require the updated API and database migration.");
+      const data = { name: field(form, "name").value, rating: Number(field(form, "rating").value), comment: field(form, "comment").value };
+      if (photo) data.photo = await reviewPhoto(photo);
+      else if (removePhoto) data.photo = null;
+      if (mealPhoto) data.mealPhoto = await reviewPhoto(mealPhoto);
+      else if (removeMealPhoto) data.mealPhoto = null;
+      await api(`/api/admin/reviews${id ? `/${id}` : ""}`, { method: id ? "PUT" : "POST", body: JSON.stringify(data) });
+      clearReview();
+      if (!id) offsets.reviews = 0;
+      await refreshReviews();
+      message("Review saved and published.");
+    });
+  });
   async function refreshAll() {
-    await Promise.all([refreshCatalog(), refreshOrders(), refreshFinance(), refreshEmployees(), refreshEmployeeRecords(), refreshOverview(), refreshCustomers(), refreshSuppliers(), refreshInventory()]);
+    await Promise.all([refreshCatalog(), refreshOrders(), refreshFinance(), refreshEmployees(), refreshEmployeeRecords(), refreshOverview(), refreshCustomers(), refreshSuppliers(), refreshInventory(), refreshReviews()]);
   }
   if (token) {
     api("/api/admin/session").then(() => { showSignedIn(true); return refreshAll(); }).catch((error) => message(error.message, true));
