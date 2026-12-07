@@ -1,0 +1,8 @@
+# Keep server-side and project files private when the repository is copied into the web root.
+# The Node.js API under /api is configured separately by cPanel and is not affected.
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^backend(/|$) - [F,L]
+  RewriteRule ^(README\.md|render\.yaml|\.gitignore)$ - [F,L]
+</IfModule>
+Options -Indexes
