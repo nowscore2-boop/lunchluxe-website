@@ -1,5 +1,6 @@
 (() => {
   const base = (window.LUNCHLUXE_API_URL || "").replace(/\/$/, "");
+  const section = document.getElementById("reviews");
   const list = document.querySelector("[data-reviews-list]");
   const status = document.querySelector("[data-reviews-status]");
   const controls = document.querySelector("[data-reviews-controls]");
@@ -68,12 +69,14 @@
       offset = requestedOffset;
       list.replaceChildren(...result.items.map(reviewCard));
       status.textContent = result.items.length ? "" : "No customer reviews have been added yet.";
+      if (!result.items.length && offset === 0) section.hidden = true;
       controls.hidden = offset === 0 && !result.hasMore;
       previous.disabled = offset === 0;
       next.disabled = !result.hasMore;
     } catch (error) {
       console.error("Could not load customer reviews:", error);
       status.textContent = "Customer reviews are temporarily unavailable.";
+      if (offset === 0 && !list.children.length) section.hidden = true;
       previous.disabled = previousDisabled;
       next.disabled = nextDisabled;
     }
